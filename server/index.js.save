@@ -1,0 +1,177 @@
+import express from 'express'
+import cors from 'cors'
+
+import bodyParser from 'body-parser'
+import mongoose from 'mongoose'
+import dotenv from 'dotenv'
+import fs from 'fs/promises'
+import path from 'path'
+
+dotenv.config()
+
+const app = express()
+app.use(cors())
+app.use(bodyParser.json())
+const mongoUri = process.env.MONGO_URI || 'mongodb://localhost:27017/leaveguard'
+
+let useInMemory = false
+let LeaveRequest = null
+
+const { Schema, model } = mongoose
+
+const leaveRequestSchema = new Schema({
+  student: { type: String, required: true },
+  subject: { type: String, required: true },
+  reason: { type: String },
+  status: { type: String, default: 'pending' },
+  testScore: { type: Number, default: null },
+  createdAt: { type: Date, default: Date.now }
+})
+
+function transformDoc(doc) {
+  if (!doc) return doc
+  const { _id, __v, ...rest } = doc
+  return { id: String(_id), ...rest }
+}
+
+// File-backed local store (persists to server/data/leave_requests.json)
+const dataFileUrl = new URL('./data/leave_requests.json', import.meta.url)
+const dataFilePath = dataFileUrl.pathname
+
+let fileStore = {
+  data: [],
+  nextId: 1,
+}
+
+async function loadFileStore() {
+  try {
+    const raw = await fs.readFile(dataFilePath, 'utf8')
+    const arr = JSON.parse(raw)
+    fileStore.data = Array.isArray(arr) ? arr : []
+    // compute nextId from existing ids
+    const maxId = fileStore.data.reduce((m, it) => Math.max(m, Number(it._id) || 0), 0)
+    fileStore.nextId = maxId + 1
+  } catch (err) {
+    fileStore = { data: [], nextId: 1 }
+    await saveFileStore()
+  }
+}
+
+async function saveFileStore() {
+  try {
+    await fs.mkdir(path.dirname(dataFilePath), { recursive: true })
+    await fs.writeFile(dataFilePath, JSON.stringify(fileStore.data, null, 2), 'utf8')
+  } catch (err) {
+    console.error('Failed to write data file:', err.message || err)
+  }
+}
+
+function createFileDoc({ student, subject, reason, status = 'pending', testScore = null }) {
+  const item = {
+    _id: (fileStore.nextId++).toString(),
+    student,
+    subject,
+    reason,
+    status,
+    testScore,
+    createdAt: new Date(),
+  }
+  fileStore.data.unshift(item)
+  saveFileStore()
+  return transformDoc(item)
+}
+
+function listFileDocs() {
+  return fileStore.data.slice().sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).map(transformDoc)
+}
+
+function updateFileDoc(id, updates) {
+  const idx = fileStore.data.findIndex(d => String(d._id) === String(id))
+  if (idx === -1) return null
+  fileStore.data[idx] = { ...fileStore.data[idx], ...updates }
+  saveFileStore()
+  return transformDoc(fileStore.data[idx])
+}
+
+// Try connecting to MongoDB; if it fails, fall back to in-memory store
+mongoose.connect(mongoUri, {
+  useNewUrlParser: true,
+  useUnifiedTopology: true,
+}).then(() => {
+  LeaveRequest = model('LeaveRequest', leaveRequestSchema)
+  console.log('Connected to MongoDB')
+}).catch(async err => {
+  useInMemory = true
+  console.error('MongoDB connection failed — using local file store. Error:', err.message || err)
+  await loadFileStore()
+  // If empty, seed some sample data
+  if (fileStore.data.length === 0) {
+    createFileDoc({ student: 'Aarav Sharma', subject: 'Medical Leave', reason: 'Fever', status: 'pending', testScore: null })
+    createFileDoc({ student: 'Priya Patel', subject: 'Family Emergency', reason: 'Wedding', status: 'testing', testScore: 85 })
+    createFileDoc({ student: 'Rohan Kumar', subject: 'Personal Work', reason: 'Relocation', status: 'approved', testScore: 92 })
+    await saveFileStore()
+  }
+})
+
+app.get('/leave-requests', async (req, res) => {
+  try {
+    if (useInMemory) {
+      return res.json(listFileDocs())
+    }
+    const list = await LeaveRequest.find().sort({ createdAt: -1 }).lean()
+    res.json(list.map(transformDoc))
+  } catch (err) {
+    res.status(500).json({ error: 'Server error' })
+  }
+})
+
+app.post('/leave-requests', async (req, res) => {
+  try {
+    const { student, subject, reason, status = 'pending', testScore = null } = req.body
+    if (useInMemory) {
+      const created = createFileDoc({ student, subject, reason, status, testScore })
+      return res.status(201).json(created)
+    }
+    const doc = await LeaveRequest.create({ student, subject, reason, status, testScore })
+    const obj = doc.toObject ? doc.toObject() : doc
+    res.status(201).json(transformDoc(obj))
+  } catch (err) {
+    res.status(400).json({ error: err.message })
+  }
+})
+
+app.post('/leave-requests/:id/test-result', async (req, res) => {
+  try {
+    const id = req.params.id
+    const { testScore, status } = req.body
+    if (useInMemory) {
+      const updated = updateFileDoc(id, { testScore, status })
+      if (!updated) return res.status(404).json({ error: 'Not found' })
+      return res.json(updated)
+    }
+    const updated = await LeaveRequest.findByIdAndUpdate(id, { testScore, status }, { new: true }).lean()
+    if (!updated) return res.status(404).json({ error: 'Not found' })
+    res.json(transformDoc(updated))
+  } catch (err) {
+    res.status(400).json({ error: err.message })
+  }
+})
+
+app.put('/leave-requests/:id', async (req, res) => {
+  try {
+    const id = req.params.id
+    if (useInMemory) {
+      const updated = updateFileDoc(id, req.body)
+      if (!updated) return res.status(404).json({ error: 'Not found' })
+      return res.json(updated)
+    }
+    const updated = await LeaveRequest.findByIdAndUpdate(id, req.body, { new: true }).lean()
+    if (!updated) return res.status(404).json({ error: 'Not found' })
+    res.json(transformDoc(updated))
+  } catch (err) {
+    res.status(400).json({ error: err.message })
+  }
+})
+
+const port = process.env.PORT || 4000
+app.listen(port, () => console.log(`LeaveGuard backend running on http://localhost:${port}`))
